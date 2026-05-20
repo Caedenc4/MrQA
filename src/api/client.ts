@@ -16,12 +16,75 @@ export interface ApiProject {
   url: string;
   swatch: 'violet' | 'green' | 'cyan' | 'orange';
   mappingMode?: string;
+  testingNotes?: string;
+}
+
+export type ApiTaskStatus =
+  | 'inbox'
+  | 'in_progress'
+  | 'needs_help'
+  | 'failed'
+  | 'passed'
+  | 'ready_for_developer';
+
+export type ApiSeverity = 'critical' | 'high' | 'medium' | 'low';
+export type ApiConfidence = 'high' | 'medium' | 'low';
+
+export interface ApiCredentialSummary {
+  id: string;
+  label: string;
+  username: string;
+  accountType: string;
+  configured: boolean;
+  updatedAt: number;
+}
+
+export interface ApiProjectSettings {
+  project: ApiProject;
+  credential: ApiCredentialSummary | null;
+}
+
+export interface ApiQaTask {
+  id: string;
+  projectId: string;
+  title: string;
+  status: ApiTaskStatus;
+  severity?: ApiSeverity;
+  confidence?: ApiConfidence;
+  pageUrl?: string;
+  summary: string;
+  expectedBehavior?: string;
+  actualBehavior?: string;
+  reproductionSteps: string[];
+  developerHandoff?: string;
+  createdBy: 'user' | 'agent';
+  assignedAgentRunId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ApiTaskComment {
+  id: string;
+  taskId: string;
+  authorType: 'user' | 'agent';
+  body: string;
+  createdAt: number;
+}
+
+export interface ApiEvidence {
+  id: string;
+  taskId: string;
+  type: 'screenshot' | 'annotated_screenshot' | 'video' | 'console_log' | 'network_log' | 'dom_snapshot' | 'note';
+  url?: string;
+  text?: string;
+  metadata?: Record<string, unknown>;
+  createdAt: number;
 }
 
 export interface ApiSession {
   id: string;
   prompt: string;
-  status: 'running' | 'completed' | 'queued' | 'failed';
+  status: 'running' | 'paused' | 'completed' | 'queued' | 'failed' | 'stopped';
   parallel: number;
   workflowsFound: number;
   mode?: string;
@@ -182,6 +245,40 @@ export const api = {
   createProject: (data: { name: string; url: string; swatch?: ApiProject['swatch']; mappingMode?: string }) =>
     req<ApiProject>('/projects', { method: 'POST', body: JSON.stringify(data) }),
   deleteProject: (id: string) => req<{ ok: true }>(`/projects/${id}`, { method: 'DELETE' }),
+  getProjectSettings: (id: string) => req<ApiProjectSettings>(`/projects/${id}/settings`),
+  updateProjectSettings: (
+    id: string,
+    data: {
+      name: string;
+      url: string;
+      testingNotes?: string;
+      credential?: { username?: string; password?: string; clear?: boolean };
+    },
+  ) => req<ApiProjectSettings>(`/projects/${id}/settings`, { method: 'PUT', body: JSON.stringify(data) }),
+
+  // QA Tasks
+  listTasks: (projectId: string) => req<ApiQaTask[]>(`/projects/${projectId}/tasks`),
+  createTask: (
+    projectId: string,
+    data: {
+      title: string;
+      summary: string;
+      status?: ApiTaskStatus;
+      severity?: ApiSeverity;
+      confidence?: ApiConfidence;
+      pageUrl?: string;
+      expectedBehavior?: string;
+      actualBehavior?: string;
+      reproductionSteps?: string[];
+      developerHandoff?: string;
+    },
+  ) => req<ApiQaTask>(`/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify(data) }),
+  updateTask: (taskId: string, data: Partial<ApiQaTask>) =>
+    req<ApiQaTask>(`/tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  listTaskComments: (taskId: string) => req<ApiTaskComment[]>(`/tasks/${taskId}/comments`),
+  addTaskComment: (taskId: string, body: string) =>
+    req<ApiTaskComment>(`/tasks/${taskId}/comments`, { method: 'POST', body: JSON.stringify({ body }) }),
+  listEvidence: (taskId: string) => req<ApiEvidence[]>(`/tasks/${taskId}/evidence`),
 
   // Mapping modes
   listMappingModes: () => req<ApiMappingMode[]>('/mapping-modes'),
@@ -191,12 +288,20 @@ export const api = {
   getSession: (id: string) => req<ApiSession>(`/sessions/${id}`),
   startSession: (
     projectId: string,
-    body: { prompt: string; url?: string; maxSteps?: number; mode?: string },
+    body: { prompt: string; url?: string; maxSteps?: number; mode?: string; headless?: boolean },
   ) =>
     req<{ id: string; status: string; mode: string }>(`/projects/${projectId}/sessions`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  pauseSession: (id: string) =>
+    req<{ ok: true; status: string }>(`/sessions/${id}/pause`, { method: 'POST' }),
+  resumeSession: (id: string) =>
+    req<{ ok: true; status: string }>(`/sessions/${id}/resume`, { method: 'POST' }),
+  stopSession: (id: string) =>
+    req<{ ok: true; status: string }>(`/sessions/${id}/stop`, { method: 'POST' }),
+  hintSession: (id: string, hint: string) =>
+    req<{ ok: true }>(`/sessions/${id}/hint`, { method: 'POST', body: JSON.stringify({ hint }) }),
 
   // Snapshots
   listProjectSnapshots: (projectId: string) =>
@@ -222,7 +327,7 @@ export const api = {
   // Chat
   listChat: (projectId: string) => req<ApiChatMsg[]>(`/projects/${projectId}/chat`),
   sendChat: (projectId: string, text: string) =>
-    req<{ user: ApiChatMsg; agent: ApiChatMsg; sessionId: string | null }>(
+    req<{ user: ApiChatMsg; agent: ApiChatMsg; sessionId: string | null; task?: ApiQaTask }>(
       `/projects/${projectId}/chat`,
       { method: 'POST', body: JSON.stringify({ text }) },
     ),
@@ -237,6 +342,7 @@ export function streamSession(
     workflow?: (w: { id: string; title: string }) => void;
     snapshot?: (s: { id: string; url: string; title: string; htmlBytes: number; extraKinds?: string[] }) => void;
     map?: (m: { id: string; kind: string; title: string }) => void;
+    frame?: (f: { step: number; url: string; title: string; jpeg: string }) => void;
   },
 ) {
   const token = getToken();
@@ -246,6 +352,7 @@ export function streamSession(
   if (handlers.workflow) es.addEventListener('workflow', (e) => handlers.workflow!(JSON.parse((e as MessageEvent).data)));
   if (handlers.snapshot) es.addEventListener('snapshot', (e) => handlers.snapshot!(JSON.parse((e as MessageEvent).data)));
   if (handlers.map) es.addEventListener('map', (e) => handlers.map!(JSON.parse((e as MessageEvent).data)));
+  if (handlers.frame) es.addEventListener('frame', (e) => handlers.frame!(JSON.parse((e as MessageEvent).data)));
   return () => es.close();
 }
 

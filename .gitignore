@@ -29,3 +29,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local JSON database contents
+database/*.json
+!database/.gitkeep

@@ -16,7 +16,7 @@ app.get('/health', (_req, res) => res.json({ ok: true, ts: Date.now() }));
 // Mounted before the JWT middleware in routes.ts.
 function tokenFromQuery(req: express.Request, res: express.Response, next: express.NextFunction) {
   const token = (req.query.token as string) || '';
-  if (!token) return res.status(401).end();
+  if (!token) return next();
   try {
     const decoded = jwt.verify(token, ENV.JWT_SECRET) as { id: string };
     (req as express.Request & { userId?: string }).userId = decoded.id;
@@ -58,13 +58,13 @@ connectDb()
   .then(() => {
     app.listen(ENV.PORT, () => {
       console.log(`[mrqa-server] listening on http://localhost:${ENV.PORT}`);
-      console.log(`[mrqa-server] mongo db: ${ENV.MONGODB_DB}`);
+      console.log('[mrqa-server] storage: local JSON files in ./database');
       if (!ENV.OPENAI_API_KEY) {
         console.log('[mrqa-server] OPENAI_API_KEY not set — agent will use heuristic planner');
       }
     });
   })
   .catch((err) => {
-    console.error('[mrqa-server] failed to connect to MongoDB:', err.message);
+    console.error('[mrqa-server] failed to initialize local database:', err.message);
     process.exit(1);
   });

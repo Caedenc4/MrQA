@@ -14,12 +14,15 @@ interface ElementSummary {
   text: string;
   role?: string;
   href?: string;
+  type?: string;
 }
 
-const SYSTEM = `You are MrQA's autonomous mapping agent. You explore web applications by choosing one interactive element to click next.
-You receive: the page title, URL, an exploration goal, recently visited URLs, and a numbered list of clickable elements.
-Respond ONLY with compact JSON: {"index": <number>, "reason": "<short reason>", "workflowTitle": "<optional title for a discovered flow>", "done": <true if exploration goal looks satisfied>}
-Pick elements that reveal new app surface area (navigation, primary CTAs, forms). Avoid logout, external links, and elements you've clicked before. Keep reasons under 12 words.`;
+const SYSTEM = `You are MrQA's fast autonomous QA agent. Your job is not to casually browse. Your job is to diagnose the user's QA goal quickly by choosing the next useful page interaction.
+You receive: the page title, URL, a QA goal or bug report, recently visited URLs, operator hints, project docs, and numbered interactive elements.
+Respond ONLY with compact JSON: {"index": <number>, "reason": "<short QA reason>", "workflowTitle": "<optional concise issue/flow title>", "done": <true if enough evidence has been gathered or the page cannot advance>}
+Choose actions that help prove or disprove the reported issue: relevant navigation, primary CTAs, form fields, search, save/delete flows, account gates, checkout, settings, upload, filters, or anything tied to the user's report.
+Avoid logout, destructive final confirmation, external marketing links, and repeated dead ends unless the user's QA goal requires them.
+If the current page already gives enough evidence, set done true and explain why. Keep reasons under 18 words.`;
 
 export async function planNextStep(opts: {
   goal: string;
@@ -28,6 +31,7 @@ export async function planNextStep(opts: {
   recentUrls: string[];
   elements: ElementSummary[];
   docs: string;
+  hints?: string[];
 }): Promise<PlanCandidate> {
   if (!ENV.OPENAI_API_KEY) {
     return heuristicPlan(opts);
@@ -38,12 +42,17 @@ export async function planNextStep(opts: {
       page: { title: opts.title, url: opts.url },
       recentUrls: opts.recentUrls.slice(-8),
       docs: opts.docs.slice(0, 2000),
-      elements: opts.elements.slice(0, 40),
+      // Live human steering — strongly bias the next pick toward these.
+      operatorHints: (opts.hints || []).slice(-5),
+      elements: opts.elements.slice(0, 80),
     });
 
     const content = await llmComplete({
       messages: [
         { role: 'system', content: SYSTEM },
+        ...((opts.hints && opts.hints.length)
+          ? [{ role: 'system' as const, content: `URGENT operator hints (override prior reasoning):\n- ${opts.hints.join('\n- ')}` }]
+          : []),
         { role: 'user', content: userMsg },
       ],
       temperature: 0.4,

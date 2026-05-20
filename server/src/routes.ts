@@ -1,17 +1,21 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
-import { col } from './db.js';
+import { createCipheriv, randomBytes, randomUUID, scryptSync } from 'node:crypto';
+import { cascadeDeleteProject, col, type ProjectDoc, type QaTaskDoc } from './db.js';
 import {
   authMiddleware,
   createUser,
   findUserByEmail,
+  localUser,
   signToken,
   verifyPassword,
   type AuthedRequest,
 } from './auth.js';
 import { runSession } from './agent.js';
+import { pauseSession, resumeSession, stopSession, getState, pushHint } from './sessionControl.js';
+import { bus } from './bus.js';
 import { llmComplete, LlmDisabledError } from './llm.js';
+import { ENV } from './env.js';
 import {
   isMappingMode,
   DEFAULT_MAPPING_MODE,
@@ -71,6 +75,7 @@ api.get(
     const u = await col
       .users()
       .findOne({ _id: req.user!.id }, { projection: { password_hash: 0 } });
+    if (!u && req.user!.id === localUser().id) return res.json(localUser());
     if (!u) return res.status(404).json({ error: 'not found' });
     res.json({ id: u._id, email: u.email, name: u.name });
   }),
@@ -83,6 +88,94 @@ async function assertProject(userId: string, projectId: string) {
   return col.projects().findOne({ _id: projectId, user_id: userId });
 }
 
+const taskStatusSchema = z.enum([
+  'inbox',
+  'in_progress',
+  'needs_help',
+  'failed',
+  'passed',
+  'ready_for_developer',
+]);
+const severitySchema = z.enum(['critical', 'high', 'medium', 'low']);
+const confidenceSchema = z.enum(['high', 'medium', 'low']);
+
+function encryptSecret(value: string) {
+  const key = scryptSync(ENV.JWT_SECRET, 'mrqa-local-credentials', 32);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64')}.${tag.toString('base64')}.${encrypted.toString('base64')}`;
+}
+
+function projectJson(p: ProjectDoc) {
+  return {
+    id: p._id,
+    name: p.name,
+    url: p.url,
+    swatch: p.swatch,
+    mappingMode: p.mapping_mode || DEFAULT_MAPPING_MODE,
+    testingNotes: p.testing_notes || '',
+  };
+}
+
+function taskJson(t: QaTaskDoc) {
+  return {
+    id: t._id,
+    projectId: t.project_id,
+    title: t.title,
+    status: t.status,
+    severity: t.severity,
+    confidence: t.confidence,
+    pageUrl: t.page_url,
+    summary: t.summary,
+    expectedBehavior: t.expected_behavior,
+    actualBehavior: t.actual_behavior,
+    reproductionSteps: t.reproduction_steps,
+    developerHandoff: t.developer_handoff,
+    createdBy: t.created_by,
+    assignedAgentRunId: t.assigned_agent_run_id,
+    createdAt: t.created_at,
+    updatedAt: t.updated_at,
+  };
+}
+
+function titleFromIssue(text: string) {
+  const first = text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/[.!?]/)[0]
+    ?.slice(0, 82);
+  if (!first) return 'Investigate reported website issue';
+  return first.length < text.trim().length ? first : `Investigate: ${first}`;
+}
+
+function buildTaskFromChat(project: ProjectDoc, text: string): QaTaskDoc {
+  const now = Date.now();
+  return {
+    _id: randomUUID(),
+    project_id: project._id,
+    title: titleFromIssue(text),
+    status: 'inbox',
+    severity: 'medium',
+    confidence: 'low',
+    page_url: project.url,
+    summary: text.trim(),
+    expected_behavior: 'Needs confirmation from configured project behavior or user-provided context.',
+    actual_behavior: text.trim(),
+    reproduction_steps: [
+      `Open ${project.url}`,
+      'Use the configured project credentials if authentication is required.',
+      `Investigate the user report: ${text.trim()}`,
+    ],
+    developer_handoff:
+      'QA intake task created from chat. Agent investigation should add evidence, exact repro steps, and final pass/fail status.',
+    created_by: 'agent',
+    created_at: now,
+    updated_at: now,
+  };
+}
+
 // ─── Projects ─────────────────────────────────────────────────────────
 api.get(
   '/projects',
@@ -93,13 +186,7 @@ api.get(
       .sort({ created_at: -1 })
       .toArray();
     res.json(
-      rows.map((r) => ({
-        id: r._id,
-        name: r.name,
-        url: r.url,
-        swatch: r.swatch,
-        mappingMode: r.mapping_mode || DEFAULT_MAPPING_MODE,
-      })),
+      rows.map(projectJson),
     );
   }),
 );
@@ -135,6 +222,122 @@ api.post(
       url: parsed.data.url,
       swatch: parsed.data.swatch,
       mappingMode,
+      testingNotes: '',
+    });
+  }),
+);
+
+api.get(
+  '/projects/:id/settings',
+  a(async (req, res) => {
+    const project = await assertProject(req.user!.id, req.params.id);
+    if (!project) return res.status(404).json({ error: 'not found' });
+    const credential = await col.credentials().findOne({
+      project_id: project._id,
+      account_type: 'default',
+      is_active: true,
+    });
+    res.json({
+      project: projectJson(project),
+      credential: credential
+        ? {
+            id: credential._id,
+            label: credential.label,
+            username: credential.username,
+            accountType: credential.account_type,
+            configured: true,
+            updatedAt: credential.updated_at,
+          }
+        : null,
+    });
+  }),
+);
+
+api.put(
+  '/projects/:id/settings',
+  a(async (req, res) => {
+    const project = await assertProject(req.user!.id, req.params.id);
+    if (!project) return res.status(404).json({ error: 'not found' });
+    const parsed = z
+      .object({
+        name: z.string().min(1),
+        url: z.string().url(),
+        testingNotes: z.string().max(10_000).optional(),
+        credential: z
+          .object({
+            username: z.string().optional(),
+            password: z.string().optional(),
+            clear: z.boolean().optional(),
+          })
+          .optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
+
+    await col.projects().updateOne(
+      { _id: project._id },
+      {
+        $set: {
+          name: parsed.data.name,
+          url: parsed.data.url,
+          testing_notes: parsed.data.testingNotes || '',
+          updated_at: Date.now(),
+        },
+      },
+    );
+
+    if (parsed.data.credential?.clear) {
+      await col.credentials().deleteMany({ project_id: project._id, account_type: 'default' });
+    } else if (parsed.data.credential?.username || parsed.data.credential?.password) {
+      const existing = await col.credentials().findOne({ project_id: project._id, account_type: 'default' });
+      const now = Date.now();
+      if (existing) {
+        await col.credentials().updateOne(
+          { _id: existing._id },
+          {
+            $set: {
+              username: parsed.data.credential.username ?? existing.username,
+              password_encrypted: parsed.data.credential.password
+                ? encryptSecret(parsed.data.credential.password)
+                : existing.password_encrypted,
+              updated_at: now,
+              is_active: true,
+            },
+          },
+        );
+      } else {
+        await col.credentials().insertOne({
+          _id: randomUUID(),
+          project_id: project._id,
+          label: 'Default account',
+          username: parsed.data.credential.username || '',
+          password_encrypted: encryptSecret(parsed.data.credential.password || ''),
+          account_type: 'default',
+          is_active: true,
+          created_at: now,
+          updated_at: now,
+        });
+      }
+    }
+
+    const next = await assertProject(req.user!.id, req.params.id);
+    const credential = await col.credentials().findOne({
+      project_id: project._id,
+      account_type: 'default',
+      is_active: true,
+    });
+    res.json({
+      project: projectJson(next!),
+      credential: credential
+        ? {
+            id: credential._id,
+            label: credential.label,
+            username: credential.username,
+            accountType: credential.account_type,
+            configured: true,
+            updatedAt: credential.updated_at,
+          }
+        : null,
     });
   }),
 );
@@ -149,17 +352,183 @@ api.delete(
       .find({ project_id: req.params.id }, { projection: { _id: 1 } })
       .map((s) => s._id)
       .toArray();
-    await Promise.all([
-      col.projects().deleteOne({ _id: req.params.id }),
-      col.sessions().deleteMany({ project_id: req.params.id }),
-      col.workflows().deleteMany({ project_id: req.params.id }),
-      col.documents().deleteMany({ project_id: req.params.id }),
-      col.chat().deleteMany({ project_id: req.params.id }),
-      sessIds.length
-        ? col.sessionLog().deleteMany({ session_id: { $in: sessIds } })
-        : Promise.resolve(),
-    ]);
+    await cascadeDeleteProject(req.params.id);
     res.json({ ok: true });
+  }),
+);
+
+// ─── QA Tasks ─────────────────────────────────────────────────────────
+api.get(
+  '/projects/:id/tasks',
+  a(async (req, res) => {
+    if (!(await assertProject(req.user!.id, req.params.id))) return res.status(404).json({ error: 'not found' });
+    const rows = await col.qaTasks().find({ project_id: req.params.id }).sort({ updated_at: -1 }).toArray();
+    res.json(rows.map(taskJson));
+  }),
+);
+
+api.post(
+  '/projects/:id/tasks',
+  a(async (req, res) => {
+    const project = await assertProject(req.user!.id, req.params.id);
+    if (!project) return res.status(404).json({ error: 'not found' });
+    const parsed = z
+      .object({
+        title: z.string().min(1),
+        summary: z.string().min(1),
+        status: taskStatusSchema.default('inbox'),
+        severity: severitySchema.optional(),
+        confidence: confidenceSchema.optional(),
+        pageUrl: z.string().url().optional(),
+        expectedBehavior: z.string().optional(),
+        actualBehavior: z.string().optional(),
+        reproductionSteps: z.array(z.string()).default([]),
+        developerHandoff: z.string().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
+    const now = Date.now();
+    const task: QaTaskDoc = {
+      _id: randomUUID(),
+      project_id: project._id,
+      title: parsed.data.title,
+      status: parsed.data.status,
+      severity: parsed.data.severity,
+      confidence: parsed.data.confidence,
+      page_url: parsed.data.pageUrl,
+      summary: parsed.data.summary,
+      expected_behavior: parsed.data.expectedBehavior,
+      actual_behavior: parsed.data.actualBehavior,
+      reproduction_steps: parsed.data.reproductionSteps,
+      developer_handoff: parsed.data.developerHandoff,
+      created_by: 'user',
+      created_at: now,
+      updated_at: now,
+    };
+    await col.qaTasks().insertOne(task);
+    await col.taskComments().insertOne({
+      _id: randomUUID(),
+      task_id: task._id,
+      project_id: project._id,
+      author_type: 'user',
+      body: 'Task created manually.',
+      created_at: now,
+    });
+    res.json(taskJson(task));
+  }),
+);
+
+async function loadOwnedTask(userId: string, taskId: string) {
+  const task = await col.qaTasks().findOne({ _id: taskId });
+  if (!task) return null;
+  const project = await assertProject(userId, task.project_id);
+  return project ? task : null;
+}
+
+api.patch(
+  '/tasks/:id',
+  a(async (req, res) => {
+    const task = await loadOwnedTask(req.user!.id, req.params.id);
+    if (!task) return res.status(404).json({ error: 'not found' });
+    const parsed = z
+      .object({
+        title: z.string().min(1).optional(),
+        status: taskStatusSchema.optional(),
+        severity: severitySchema.optional(),
+        confidence: confidenceSchema.optional(),
+        pageUrl: z.string().url().or(z.literal('')).optional(),
+        summary: z.string().min(1).optional(),
+        expectedBehavior: z.string().optional(),
+        actualBehavior: z.string().optional(),
+        reproductionSteps: z.array(z.string()).optional(),
+        developerHandoff: z.string().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
+    const update: Partial<QaTaskDoc> = { updated_at: Date.now() };
+    if (parsed.data.title !== undefined) update.title = parsed.data.title;
+    if (parsed.data.status !== undefined) update.status = parsed.data.status;
+    if (parsed.data.severity !== undefined) update.severity = parsed.data.severity;
+    if (parsed.data.confidence !== undefined) update.confidence = parsed.data.confidence;
+    if (parsed.data.pageUrl !== undefined) update.page_url = parsed.data.pageUrl || undefined;
+    if (parsed.data.summary !== undefined) update.summary = parsed.data.summary;
+    if (parsed.data.expectedBehavior !== undefined) update.expected_behavior = parsed.data.expectedBehavior;
+    if (parsed.data.actualBehavior !== undefined) update.actual_behavior = parsed.data.actualBehavior;
+    if (parsed.data.reproductionSteps !== undefined) update.reproduction_steps = parsed.data.reproductionSteps;
+    if (parsed.data.developerHandoff !== undefined) update.developer_handoff = parsed.data.developerHandoff;
+    await col.qaTasks().updateOne({ _id: task._id }, { $set: update });
+
+    if (parsed.data.status && parsed.data.status !== task.status) {
+      await col.taskComments().insertOne({
+        _id: randomUUID(),
+        task_id: task._id,
+        project_id: task.project_id,
+        author_type: 'agent',
+        body: `Status changed from ${task.status} to ${parsed.data.status}.`,
+        created_at: Date.now(),
+      });
+    }
+
+    const next = await col.qaTasks().findOne({ _id: task._id });
+    res.json(taskJson(next!));
+  }),
+);
+
+api.get(
+  '/tasks/:id/comments',
+  a(async (req, res) => {
+    const task = await loadOwnedTask(req.user!.id, req.params.id);
+    if (!task) return res.status(404).json({ error: 'not found' });
+    const rows = await col.taskComments().find({ task_id: task._id }).sort({ created_at: 1 }).toArray();
+    res.json(
+      rows.map((r) => ({
+        id: r._id,
+        taskId: r.task_id,
+        authorType: r.author_type,
+        body: r.body,
+        createdAt: r.created_at,
+      })),
+    );
+  }),
+);
+
+api.post(
+  '/tasks/:id/comments',
+  a(async (req, res) => {
+    const task = await loadOwnedTask(req.user!.id, req.params.id);
+    if (!task) return res.status(404).json({ error: 'not found' });
+    const parsed = z.object({ body: z.string().min(1) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid comment' });
+    const row = {
+      _id: randomUUID(),
+      task_id: task._id,
+      project_id: task.project_id,
+      author_type: 'user' as const,
+      body: parsed.data.body,
+      created_at: Date.now(),
+    };
+    await col.taskComments().insertOne(row);
+    res.json({ id: row._id, taskId: row.task_id, authorType: row.author_type, body: row.body, createdAt: row.created_at });
+  }),
+);
+
+api.get(
+  '/tasks/:id/evidence',
+  a(async (req, res) => {
+    const task = await loadOwnedTask(req.user!.id, req.params.id);
+    if (!task) return res.status(404).json({ error: 'not found' });
+    const rows = await col.evidence().find({ task_id: task._id }).sort({ created_at: -1 }).toArray();
+    res.json(
+      rows.map((r) => ({
+        id: r._id,
+        taskId: r.task_id,
+        type: r.type,
+        url: r.url,
+        text: r.text,
+        metadata: r.metadata,
+        createdAt: r.created_at,
+      })),
+    );
   }),
 );
 
@@ -224,6 +593,7 @@ api.post(
         url: z.string().url().optional(),
         maxSteps: z.number().int().min(1).max(40).optional(),
         mode: z.string().optional(),
+        headless: z.boolean().optional(),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });
@@ -250,11 +620,86 @@ api.post(
       prompt: parsed.data.prompt,
       mode,
       maxSteps: parsed.data.maxSteps,
+      headless: parsed.data.headless,
     }).catch((err) => console.error('[runSession]', err));
     res.json({ id, status: 'running', mode });
   }),
 );
 
+// ─── Session control ──────────────────────────────────────────────────
+async function loadOwnedSession(userId: string, sessionId: string) {
+  const s = await col.sessions().findOne({ _id: sessionId });
+  if (!s) return null;
+  const project = await col.projects().findOne({ _id: s.project_id });
+  if (!project || project.user_id !== userId) return null;
+  return s;
+}
+
+api.post(
+  '/sessions/:id/pause',
+  a(async (req, res) => {
+    const s = await loadOwnedSession(req.user!.id, req.params.id);
+    if (!s) return res.status(404).json({ error: 'not found' });
+    if (!pauseSession(s._id)) {
+      return res.status(409).json({ error: `cannot pause from state ${getState(s._id) ?? s.status}` });
+    }
+    await col.sessions().updateOne({ _id: s._id }, { $set: { status: 'paused' } });
+    bus.publish(`session:${s._id}`, 'status', { status: 'paused' });
+    res.json({ ok: true, status: 'paused' });
+  }),
+);
+
+api.post(
+  '/sessions/:id/resume',
+  a(async (req, res) => {
+    const s = await loadOwnedSession(req.user!.id, req.params.id);
+    if (!s) return res.status(404).json({ error: 'not found' });
+    if (!resumeSession(s._id)) {
+      return res.status(409).json({ error: `cannot resume from state ${getState(s._id) ?? s.status}` });
+    }
+    await col.sessions().updateOne({ _id: s._id }, { $set: { status: 'running' } });
+    bus.publish(`session:${s._id}`, 'status', { status: 'running' });
+    res.json({ ok: true, status: 'running' });
+  }),
+);
+
+api.post(
+  '/sessions/:id/stop',
+  a(async (req, res) => {
+    const s = await loadOwnedSession(req.user!.id, req.params.id);
+    if (!s) return res.status(404).json({ error: 'not found' });
+    if (!stopSession(s._id)) {
+      // Not in registry — likely already finished. Mark stopped if still running in DB.
+      if (s.status === 'running' || s.status === 'paused') {
+        await col
+          .sessions()
+          .updateOne({ _id: s._id }, { $set: { status: 'stopped', completed_at: Date.now() } });
+        bus.publish(`session:${s._id}`, 'status', { status: 'stopped' });
+      }
+    }
+    res.json({ ok: true, status: 'stopped' });
+  }),
+);
+
+api.post(
+  '/sessions/:id/hint',
+  a(async (req, res) => {
+    const parsed = z.object({ hint: z.string().min(1).max(500) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid hint' });
+    const s = await loadOwnedSession(req.user!.id, req.params.id);
+    if (!s) return res.status(404).json({ error: 'not found' });
+    if (!pushHint(s._id, parsed.data.hint)) {
+      return res.status(409).json({ error: 'session is not live' });
+    }
+    bus.publish(`session:${s._id}`, 'log', {
+      id: randomUUID(),
+      ts: Date.now(),
+      kind: 'info',
+      text: `Operator hint queued: ${parsed.data.hint}`,
+    });
+    res.json({ ok: true });
+  }),
+);
 // ─── Workflows ────────────────────────────────────────────────────────
 api.get(
   '/projects/:id/workflows',
@@ -376,11 +821,17 @@ api.post(
     };
     await col.chat().insertOne(userMsg);
 
-    const wantsMap = /\b(map|explore|crawl|test|run)\b/i.test(parsed.data.text);
+    const wantsMap =
+      /\b(map|explore|crawl|test|run|investigate|reproduce|check|diagnose|verify|inspect)\b/i.test(parsed.data.text) ||
+      /\b(broken|bug|not working|doesn'?t work|fails?|error|issue)\b/i.test(parsed.data.text);
+    const intakeTask = buildTaskFromChat(project, parsed.data.text);
     let kickedSessionId: string | null = null;
     if (wantsMap) {
       const chatMode: MappingModeId = project.mapping_mode || DEFAULT_MAPPING_MODE;
       kickedSessionId = randomUUID();
+      intakeTask.status = 'in_progress';
+      intakeTask.assigned_agent_run_id = kickedSessionId;
+      intakeTask.updated_at = Date.now();
       await col.sessions().insertOne({
         _id: kickedSessionId,
         project_id: project._id,
@@ -400,6 +851,17 @@ api.post(
         mode: chatMode,
       }).catch((err) => console.error('[chat→runSession]', err));
     }
+    await col.qaTasks().insertOne(intakeTask);
+    await col.taskComments().insertOne({
+      _id: randomUUID(),
+      task_id: intakeTask._id,
+      project_id: project._id,
+      author_type: 'agent',
+      body: wantsMap
+        ? 'Created from chat intake and moved to In Progress because a live investigation started.'
+        : 'Created from chat intake. This is ready for focused QA investigation and can be moved as evidence is added.',
+      created_at: Date.now(),
+    });
 
     // Gather project context for the assistant
     const [recentWorkflows, recentSessions, docs, history] = await Promise.all([
@@ -464,8 +926,9 @@ api.post(
     const system = `You are MrQA, an AI QA assistant. You help the user understand and test their web application.
 You have access to project context (target URL, mapped workflows, past exploration sessions, uploaded documents).
 Be concise (1-4 short paragraphs unless the user asks for detail). Reference specific workflows or docs by name when relevant.
-If the user asks you to "map", "explore", "crawl", "test", or "run", a Playwright session has already been started for them — confirm and tell them to watch the Sessions view.
+If the user asks you to investigate, reproduce, diagnose, test, run, check, map, explore, or reports a likely bug, a Playwright session has already been started for them — confirm that the center Live Agent View will show the browser frames and process log while evidence is added.
 If you don't know something, say so. Do not invent workflows that aren't in the context.
+The latest user message has also been converted into a QA intake task. Mention that task and keep the next step practical.
 
 PROJECT CONTEXT:
 ${projectContext}`;
@@ -488,13 +951,13 @@ ${projectContext}`;
     } catch (err) {
       if (err instanceof LlmDisabledError) {
         agentText = kickedSessionId
-          ? `Starting an exploration session against ${project.url}. Watch the Sessions view for live progress. (LLM chat is disabled — set OPENAI_API_KEY in server/.env to enable conversational replies.)`
-          : `Received. (LLM chat is disabled — set OPENAI_API_KEY in server/.env to enable conversational replies.)`;
+          ? `Created QA task "${intakeTask.title}" and started a live investigation against ${project.url}. Watch the center Live Agent View for browser frames, actions, and evidence events.`
+          : `Created QA task "${intakeTask.title}" in Inbox. Add screenshots, video, or expected behavior and I can tighten the repro details.`;
       } else {
         console.warn('[chat] LLM failed:', (err as Error).message);
         agentText = kickedSessionId
-          ? `Starting an exploration session against ${project.url}. (LLM error: ${(err as Error).message})`
-          : `Sorry — I couldn't reach the language model just now. (${(err as Error).message})`;
+          ? `Created QA task "${intakeTask.title}" and started a live investigation against ${project.url}. Watch the center Live Agent View while it runs. (LLM error: ${(err as Error).message})`
+          : `Created QA task "${intakeTask.title}" in Inbox. I couldn't reach the language model just now, so the task uses the raw chat report.`;
       }
     }
 
@@ -511,6 +974,7 @@ ${projectContext}`;
       user: { id: userMsg._id, role: userMsg.role, text: userMsg.text, ts: userMsg.ts },
       agent: { id: agentMsg._id, role: agentMsg.role, text: agentMsg.text, ts: agentMsg.ts },
       sessionId: kickedSessionId,
+      task: taskJson(intakeTask),
     });
   }),
 );

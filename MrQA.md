@@ -1,254 +1,859 @@
-# MrQA — Mapping AI
+# MrQA Project Plan
 
-A self-directed agent that independently maps **200+ test cases in minutes** with zero human intervention. It plans its own approach, explores autonomously, and delivers a detailed map of how your product really works.
+MrQA is a live QA agent workbench for diagnosing website issues and turning messy user input into clear, developer-ready bug reports. The user can describe a problem in a few words, upload a screenshot, share a video, or provide partial context. MrQA investigates the configured website, reproduces or validates the issue when possible, shows the user what the agent is doing in a central live browser viewport, captures evidence, and creates a structured QA task that can move through an Asana-style workflow.
 
-> **Join early access** — available in product test outline and AI chat prompt.
-
----
-
-## Table of Contents
-
-1. [What is MrQA?](#what-is-mrqa)
-2. [Why MrQA Exists](#why-mrqa-exists)
-3. [How It Works](#how-it-works)
-4. [Autonomous AI Exploration](#autonomous-ai-exploration)
-5. [Mapping Agent Benchmarks](#mapping-agent-benchmarks)
-6. [Continuously Expanding Coverage](#continuously-expanding-coverage)
-7. [Document-Driven Exploration](#document-driven-exploration)
-8. [Key Capabilities](#key-capabilities)
-9. [Use Cases](#use-cases)
-10. [Comparison: Traditional QA vs. MrQA](#comparison-traditional-qa-vs-mrqa)
-11. [Architecture Overview](#architecture-overview)
-12. [Workflow Lifecycle](#workflow-lifecycle)
-13. [FAQ](#faq)
-14. [Glossary](#glossary)
-15. [Getting Started](#getting-started)
+The product is not primarily a generic autonomous crawler. It is a focused QA workbench: a central live agent viewport for watching the website under test, a chat intake rail for giving the agent context, a project settings area for website access, and a task board for tracking issues from intake through pass, fail, blocked, or developer handoff.
 
 ---
 
-## What is MrQA?
+## Product Thesis
 
-MrQA (**Mapping AI**) is an autonomous QA agent that explores your application the way a real user would — clicking, typing, switching accounts, swapping devices — and produces a living map of every meaningful workflow it discovers. Unlike scripted test runners, MrQA does not require you to predefine flows, selectors, or assertions. You point it at your product; it figures out the rest.
+QA teams and solo builders often know something is wrong before they know exactly what is wrong. The first report may be vague:
 
-The output is more than a list of tests: it is a structured, navigable model of your application's behavior, including the relationships between features, user roles, and platforms.
+- "This button does not work."
+- "The layout looks broken on mobile."
+- "User cannot access billing."
+- "Here is a screenshot. Figure out the issue."
 
----
+MrQA's job is to convert that rough input into a useful QA artifact. It should inspect the website, ask only when needed, use screenshots and videos as evidence, determine the likely failure, and produce a bug task detailed enough for a developer to act on.
 
-## Why MrQA Exists
-
-Modern products evolve faster than QA teams can keep up with. Manual test authoring is slow, brittle, and expensive — and the moment a feature ships, the test suite is already out of date. MrQA addresses three persistent gaps:
-
-- **Coverage gap** — Teams know they're missing flows but lack the time to enumerate them.
-- **Maintenance gap** — Existing tests rot as the UI changes.
-- **Knowledge gap** — Tribal knowledge about *how the product actually works* lives in a few people's heads.
-
-By mapping the product autonomously and continuously, MrQA closes all three.
+The agent must be fast. It should prefer quick investigation loops, small focused tool calls, and concise reasoning. When a deeper investigation is required, it should escalate intentionally instead of burning time and tokens by wandering.
 
 ---
 
-## How It Works
+## Core Experience
 
-At a high level, the Mapping Agent operates in a loop:
+The application has three primary areas:
 
-1. **Plan** — The agent forms a hypothesis about what to explore next based on what it has already seen and any documentation provided.
-2. **Act** — It drives the application directly (web browser, iOS simulator, or Android emulator).
-3. **Observe** — It captures the resulting state: DOM, screenshots, network calls, role context.
-4. **Reason** — It updates its internal map, identifies new branches, and decides where to go next.
-5. **Record** — Each completed workflow is saved as a structured test case with steps, expected outcomes, and platform metadata.
+1. **Center live agent viewport**
+   - The main work surface.
+   - The user watches the website the agent is testing.
+   - The viewport shows streamed browser frames, current URL/page title, current step, and run status.
+   - The viewport includes an agent process log that explains visible actions, decisions, evidence captures, and next-step reasons.
+   - This area is mandatory. It is not optional and must not be replaced by chat.
 
-The agent runs this loop in parallel across many sessions, which is why it can map hundreds of workflows in minutes.
+2. **Left QA chat and intake rail**
+   - The user talks to the QA agent here.
+   - The user can provide text, screenshots, videos, URLs, steps, expected behavior, actual behavior, or partial clues.
+   - The agent responds like a working QA teammate: it investigates, summarizes what it found, asks clarifying questions only when needed, and creates or updates tasks.
 
----
+3. **Settings and project configuration**
+   - The user selects or creates a project.
+   - The user enters the target website URL.
+   - The user names the project.
+   - The user provides login credentials that the QA agent can use during testing.
+   - Future account tiers and role-based testing are planned here, but not part of the first implementation focus.
 
-## Autonomous AI Exploration
-
-**Prompt the agent to map your application.**
-
-The Mapping Agent independently navigates an application and creates a detailed map of its features and user workflows. As needed, it can:
-
-- Switch user roles (admin, member, guest, custom personas)
-- Toggle between devices (web, iOS, and Android)
-- Discover workflows that span multiple users and multiple platforms
-- Handle authentication, MFA, and session state
-- Recognize modal dialogs, multi-step forms, and async loading states
-
-You give it a single prompt — *"Map our application"* — and walk away.
-
----
-
-## Mapping Agent Benchmarks
-
-**200 workflows mapped without intervention.**
-
-Years of R&D into agent performance have made the latest Mapping Agent (V3):
-
-- **4× more effective** at identifying critical workflows without human intervention
-- **Run time cut in half** compared to prior versions
-- **Higher fidelity** in distinguishing meaningful workflows from incidental UI noise
-
-| Metric | V2 | V3 | Improvement |
-|---|---|---|---|
-| Workflows discovered (avg) | ~50 | 200+ | 4× |
-| Time to first map | Baseline | 50% | 2× faster |
-| Human intervention required | Frequent | None | — |
-
-*Measured on the Autonomous Exploration Benchmark.*
+4. **Right-side QA task board and task detail rail**
+   - An Asana-style board lives on the right side of the application.
+   - Tasks can be created by the user or generated by the AI agent.
+   - Tasks move between QA states such as Inbox, In Progress, Needs Help, Failed, Passed, and Ready for Developer.
+   - Each task has comments, evidence, status history, and structured issue details.
 
 ---
 
-## Continuously Expanding Coverage
+## Primary User Workflow
 
-**Map new coverage as you ship new features.**
-
-Rather than just adding isolated tests as your product grows, the Mapping Agent:
-
-1. **Detects** new screens, routes, and components after each deploy
-2. **Learns** how new features fit into existing user flows
-3. **Adjusts** relevant existing tests so they don't break
-4. **Creates** new tests where coverage is missing
-5. **Notifies** the team in chat when changes are made
-
-> In the chat, MrQA proactively says: *"I noticed a new checkout step. I've added 3 tests and updated 2 existing flows."*
-
-This means your test suite keeps pace with your roadmap instead of falling behind it.
-
----
-
-## Document-Driven Exploration
-
-**Train the agent on your documentation.**
-
-The Mapping Agent's multi-modal input also accepts:
-
-- Test plans
-- Product requirements (PRDs)
-- Help docs and knowledge bases
-- API documentation
-- Design specs and Figma exports
-- Past bug reports
-
-The agent uses this context to understand:
-
-- **Business logic** — what the product is *supposed* to do
-- **Dynamic element behaviors** — components that change based on state
-- **Feature flags** — variants and rollout segments
-- **Integrations** — third-party services in the flow
-- **External dependencies** — APIs, webhooks, payment providers
-
-The more context you give it, the smarter its exploration becomes.
+1. The user creates a project in Settings.
+2. The user enters:
+   - Project name
+   - Website URL
+   - Username
+   - Password
+   - Optional notes about what the website is supposed to do
+3. The user opens the QA console.
+4. The user provides a prompt, screenshot, video, task, or short issue description.
+5. MrQA interprets the request and decides the fastest useful investigation path.
+6. MrQA uses available tools to inspect the website while the user watches the live browser viewport.
+7. MrQA collects evidence:
+   - Screenshots
+   - Video clips or replay references
+   - Page URL
+   - Browser and viewport
+   - Console errors
+   - Network failures
+   - DOM or accessibility clues
+   - Reproduction steps
+8. MrQA creates or updates a QA task.
+9. The task appears on the right-side board.
+10. The user can move the task, comment on it, provide more context, or ask the agent to continue investigating.
+11. When the issue is clear, MrQA prepares the task for developer handoff.
 
 ---
 
-## Key Capabilities
+## Project Settings Scope
 
-| Capability | Description |
+Settings must support one active project at MVP launch.
+
+### Required Fields
+
+| Field | Required | Notes |
+|---|---:|---|
+| Project name | Yes | User-friendly name shown throughout the app |
+| Website URL | Yes | Main target website for QA investigation |
+| Login username | Optional | Required only for authenticated testing |
+| Login password | Optional | Required only for authenticated testing |
+| Testing notes | Optional | Short guidance about product behavior, permissions, or known flows |
+
+### Credential Usage
+
+Credentials are used by the QA agent to log into the selected website during investigation. They should be treated as sensitive data.
+
+MVP expectations:
+
+- Store credentials securely.
+- Never display saved passwords in plain text.
+- Do not include passwords in agent-visible task summaries unless absolutely necessary.
+- Allow credentials to be updated or cleared.
+- Clearly show whether credentials are configured.
+
+### Coming Soon: Multiple Accounts
+
+Multi-account testing is in scope for the overall product but should be treated as a coming soon feature, not MVP focus.
+
+Future support should allow a project to define multiple test accounts, such as:
+
+- Low-tier account
+- Mid-tier account
+- High-tier account
+- Admin account
+- Member account
+- Guest or restricted account
+
+The purpose is to test permission and feature differences across account levels. Example:
+
+- Low-tier user should not access premium analytics.
+- Mid-tier user should access standard reports but not advanced exports.
+- High-tier user should access all premium features.
+- Admin user should see settings that normal members cannot.
+
+The MVP should leave clean data structures and UI space for this future expansion without requiring full implementation now.
+
+---
+
+## Center Live Agent View
+
+The center of the application is a live browser viewport where the user watches the QA agent operate on the selected website.
+
+This is the main product surface. The user must be able to see the webpage, watch navigation happen, see what the agent clicks, and read a concise process trail explaining what the agent is doing and why.
+
+### Live View Requirements
+
+The center view should show:
+
+- Current browser frame or screenshot stream.
+- Current URL.
+- Current page title.
+- Current step number.
+- Run status: idle, running, completed, failed, stopped.
+- Agent action log.
+- Evidence capture events.
+- Error events.
+- A clear empty state when no run has started.
+- A Run Agent control for manually starting investigation against the current task or project URL.
+
+### Agent Process Log
+
+The process log should show the agent's visible QA reasoning in practical terms:
+
+- What page it loaded.
+- What it is trying to verify.
+- Which action it chose next.
+- Why that action is useful.
+- What it clicked or attempted to click.
+- What evidence it captured.
+- What failed or looked suspicious.
+- Why it stopped, passed, failed, or asked for help.
+
+The process log should not expose hidden private chain-of-thought verbatim. It should expose useful QA-facing reasoning summaries, action rationales, and evidence notes so the user can trust and audit the work.
+
+### Live View Behavior
+
+When the agent is running:
+
+1. The browser frame updates as the agent navigates.
+2. The process log updates as the agent plans, clicks, captures evidence, and evaluates results.
+3. The selected task can be updated as evidence is found.
+4. The right-side task board remains visible so status changes are obvious.
+5. The user can continue adding context in chat while the run is active.
+
+---
+
+## Left QA Chat
+
+The chat is the intake and collaboration surface, not the center live view. It should sit beside the live viewport and feed work into the agent.
+
+### Chat Input Types
+
+The chat should accept:
+
+- Plain text
+- Screenshots
+- Video clips or screen recordings
+- URLs or page paths
+- Partial bug descriptions
+- Expected behavior notes
+- Actual behavior notes
+- Task references
+- Follow-up instructions
+
+### Agent Behavior
+
+The agent should behave like a fast QA analyst.
+
+It should:
+
+- Parse messy user input.
+- Identify what is known, unknown, and assumed.
+- Decide whether it can investigate immediately.
+- Start a live browser run when the user asks to investigate, reproduce, test, run, check, diagnose, or describes a likely bug.
+- Use the configured website and credentials when needed.
+- Reproduce the issue when possible.
+- Capture relevant evidence.
+- Avoid unnecessary exploration outside the issue scope.
+- Create a clear task once it has enough information.
+- Ask focused questions when the missing detail blocks useful diagnosis.
+- Update existing tasks when new evidence arrives.
+
+The agent should not act like a slow research assistant. It should move quickly, make practical QA judgments, and keep the user informed.
+
+### Example Chat Flows
+
+#### Flow 1: Minimal Context
+
+User:
+
+> Checkout is broken.
+
+Agent should:
+
+1. Look at the project website.
+2. Identify checkout entry points.
+3. Try to reproduce checkout flow.
+4. Capture the exact failure.
+5. Create a task with repro steps and evidence.
+6. Move task to Failed or Needs Help depending on confidence.
+
+#### Flow 2: Screenshot Input
+
+User uploads a screenshot and says:
+
+> This looks wrong.
+
+Agent should:
+
+1. Analyze the screenshot.
+2. Identify the likely page or component.
+3. Compare visible UI to the live website when possible.
+4. Annotate the screenshot if useful.
+5. Create a task describing the visual defect.
+
+#### Flow 3: Permission Testing
+
+User:
+
+> Low tier should not see this page.
+
+MVP agent should:
+
+1. Use the currently configured account.
+2. Check whether access is possible.
+3. Record the observed behavior.
+4. Create a task if access appears incorrect.
+5. Mark multi-account comparison as a future enhancement if needed.
+
+Future agent should:
+
+1. Test the same path across low, mid, and high-tier accounts.
+2. Compare expected permissions.
+3. Produce a role-based access matrix.
+
+---
+
+## Right-Side QA Board
+
+The right side of the application should show a task board inspired by Asana-style task movement.
+
+### Required Columns
+
+| Column | Meaning |
 |---|---|
-| Autonomous mapping | 200+ test cases mapped in minutes, zero human intervention |
-| Multi-platform | Web, iOS, and Android in a single coherent map |
-| Multi-user | Switches roles to map cross-user and collaborative workflows |
-| Continuous coverage | Adapts tests as your product evolves |
-| Document-aware | Ingests PRDs, help docs, test plans, and requirements |
-| Self-healing tests | Updates selectors and steps when the UI changes |
-| Chat-native | Proactive notifications and natural-language prompts |
-| Parallel execution | Runs many exploration sessions concurrently |
+| Inbox | New task or untriaged issue |
+| In Progress | Agent or user is actively investigating |
+| Needs Help | Agent cannot confidently diagnose without more context |
+| Failed | QA confirmed a bug or broken behavior |
+| Passed | QA confirmed behavior works as expected |
+| Ready for Developer | Task has enough detail and evidence for engineering handoff |
+
+### Task Movement
+
+Tasks can be moved by:
+
+- User drag-and-drop
+- User command in chat
+- Agent decision after investigation
+- Manual status change in task detail view
+
+The agent should explain meaningful status changes in the task comments. Example:
+
+> Moved to Failed because checkout payment submission returns a 500 response after clicking Pay.
+
+### Task Detail View
+
+Each task should include:
+
+- Title
+- Status
+- Severity
+- Confidence level
+- Project
+- Website URL or page path
+- Description
+- Expected behavior
+- Actual behavior
+- Reproduction steps
+- Evidence attachments
+- Browser or device context
+- Console errors
+- Network errors
+- Agent notes
+- User comments
+- Status history
+- Created date
+- Updated date
+
+### Comments
+
+Tasks need a comment section where:
+
+- The agent can explain findings.
+- The user can add context.
+- The agent can ask targeted questions.
+- Investigation history remains visible.
+- Developer handoff notes can be refined.
 
 ---
 
-## Use Cases
+## QA Task Output Standard
 
-- **Pre-release regression** — Run the full map before each deploy to catch breakage.
-- **Feature audits** — Ask the agent to focus on a specific area ("map everything in billing").
-- **Onboarding new engineers** — Use the generated map as living documentation.
-- **Post-incident discovery** — Find related flows after a bug to expand coverage where it matters.
-- **Compliance and audit trails** — Produce evidence of test coverage across user roles and platforms.
-- **Cross-platform parity** — Verify that web, iOS, and Android behave consistently.
+Every developer-ready task should be structured enough that an engineer can understand the issue without reopening the chat.
 
----
+### Required Developer-Ready Format
 
-## Comparison: Traditional QA vs. MrQA
+```md
+## Summary
+Short description of the issue.
 
-| Dimension | Traditional QA | MrQA Mapping AI |
-|---|---|---|
-| Test authoring | Manual, per-flow | Autonomous |
-| Time to coverage | Weeks to months | Minutes |
-| Maintenance | High — selectors break | Self-healing |
-| Cross-platform | Separate suites | Unified map |
-| Multi-user flows | Hard to script | Native |
-| Adapts to new features | No | Yes |
-| Documentation as input | No | Yes |
-| Output | List of tests | Living map of the product |
+## Environment
+- Project:
+- Website:
+- Page or route:
+- Browser:
+- Viewport:
+- Account used:
 
----
+## Severity
+Critical / High / Medium / Low
 
-## Architecture Overview
+## Confidence
+High / Medium / Low
 
-MrQA is composed of a few cooperating systems:
+## Expected Behavior
+What should happen.
 
-- **Planner** — Decides what to explore next based on the current map and prompts.
-- **Executor** — Drives browsers and mobile emulators; handles auth, role switching, and device toggles.
-- **Perception layer** — Multi-modal model that interprets DOM, screenshots, and accessibility trees.
-- **Memory** — Persistent map of discovered workflows, screens, and state transitions.
-- **Doc ingestor** — Indexes PRDs, help docs, and other context for the planner.
-- **Notifier** — Posts updates and discoveries to chat.
+## Actual Behavior
+What happened instead.
 
----
+## Reproduction Steps
+1. Step one
+2. Step two
+3. Step three
 
-## Workflow Lifecycle
+## Evidence
+- Screenshot:
+- Video:
+- Console errors:
+- Network errors:
 
-A single workflow goes through these stages inside MrQA:
+## QA Notes
+Additional context, assumptions, or uncertainty.
 
-1. **Discovered** — The agent reached a new screen or interaction.
-2. **Explored** — The agent completed the flow end-to-end at least once.
-3. **Mapped** — The flow has stable steps, expected outcomes, and metadata.
-4. **Verified** — The flow has run successfully across the configured platforms and roles.
-5. **Maintained** — The agent updates the flow automatically as the product changes.
+## Developer Handoff
+Clear statement of what needs investigation or fixing.
+```
 
----
+### Severity Guidance
 
-## FAQ
+| Severity | Definition |
+|---|---|
+| Critical | Blocks core user flow, causes data loss, security risk, or complete outage |
+| High | Major feature broken, serious permission issue, or high-impact regression |
+| Medium | Important bug with workaround or limited scope |
+| Low | Minor visual issue, copy issue, edge case, or polish problem |
 
-**Does MrQA require me to write any tests?**
-No. You provide access to your application and (optionally) documentation. The agent does the rest.
+### Confidence Guidance
 
-**What platforms are supported?**
-Web, iOS, and Android. The agent can switch between them within a single workflow.
-
-**How does it handle authentication?**
-You provide credentials or a sign-in method once. The agent manages sessions, role switches, and re-authentication automatically.
-
-**Can it test multi-user flows (e.g., one user invites another)?**
-Yes — multi-user, cross-role, and cross-device flows are first-class.
-
-**What happens when my UI changes?**
-The agent notices the change, updates affected workflows, and notifies you in chat.
-
-**Can I scope it to a specific area of the product?**
-Yes. Prompt it: *"Map only the settings and billing areas"* — and it will.
-
-**Is my data safe?**
-MrQA runs in isolated environments and supports configurable data handling for sensitive flows.
+| Confidence | Definition |
+|---|---|
+| High | Agent reproduced issue and has clear evidence |
+| Medium | Evidence strongly suggests issue, but one detail is uncertain |
+| Low | Agent found a possible issue but needs user confirmation or more access |
 
 ---
 
-## Glossary
+## Evidence and Diagnosis Tools
 
-- **Mapping Agent** — The autonomous AI that explores and maps your application.
-- **Workflow** — A discrete user task (e.g., "create a project," "invite a teammate").
-- **Map** — The structured collection of all discovered workflows and their relationships.
-- **Role** — A user persona (admin, member, guest, etc.) the agent can switch between.
-- **V3** — The current generation of the Mapping Agent.
-- **Autonomous Exploration Benchmark** — The internal benchmark used to measure agent performance.
+MrQA should support multiple diagnostic inputs and outputs.
+
+### Inputs
+
+- Screenshots
+- Videos
+- Text descriptions
+- Website state
+- Browser console logs
+- Network traces
+- DOM snapshots
+- Accessibility tree
+- User credentials
+- User-provided expected behavior
+
+### Outputs
+
+- Bug task
+- Pass/fail result
+- Live browser frame stream
+- Agent process log
+- Annotated screenshot
+- Short video evidence
+- Reproduction steps
+- Console and network excerpts
+- Comment updates
+- Developer handoff summary
+
+### Screenshot Annotation
+
+The system should support evidence markup, including:
+
+- Arrows
+- Boxes
+- Highlight regions
+- Labels
+- Before and after comparisons
+
+This matters because visual bugs often need direct pointing. The task should make it obvious what is broken.
+
+### Video Evidence
+
+When useful, the agent should capture or attach a short clip showing:
+
+- The action taken
+- The failure happening
+- The resulting broken state
+
+Video should be short and issue-focused. It should not include unnecessary wandering.
 
 ---
 
-## Getting Started
+## Agent Speed and Cost Requirements
 
-1. **Join early access** — request an invite.
-2. **Connect your application** — provide a URL or mobile build, plus sign-in credentials.
-3. **(Optional) Upload documentation** — PRDs, help docs, test plans.
-4. **Prompt the agent** — *"Map my application."*
-5. **Review the map** — explore discovered workflows, share with your team, and let MrQA keep it up to date.
+The selected agent must be fast enough for interactive QA work. The user should feel like they are working with a quick QA teammate, not waiting on a long autonomous crawl.
+
+### Performance Principles
+
+- Prefer short investigation loops.
+- Keep each agent step scoped to the active issue.
+- Use lightweight reasoning for simple classification.
+- Use stronger reasoning only when the issue is ambiguous or high impact.
+- Avoid full-site crawling unless explicitly requested.
+- Reuse project context and previous task knowledge.
+- Stop once the task has enough developer-ready detail.
+
+### Agent Routing
+
+The product should use a tiered agent strategy:
+
+| Work Type | Agent Strategy |
+|---|---|
+| Chat response, task formatting, status updates | Fast low-latency model |
+| Screenshot understanding | Fast multimodal model |
+| Website interaction planning | Fast browser-capable agent loop |
+| Hard diagnosis or unclear failures | Escalate to stronger model only when needed |
+| Final developer-ready task writing | Fast model with structured output |
+
+The exact model should be configurable so the product can always use the fastest reliable option available from the chosen provider.
+
+### Stop Conditions
+
+The agent should stop investigating when:
+
+- It has reproduced the bug.
+- It has enough evidence for a developer task.
+- It determines the behavior passes.
+- It needs missing credentials or user context.
+- It reaches a configured time, cost, or step limit.
 
 ---
 
-*MrQA — autonomous mapping for the products you actually ship.*
+## MVP Scope
+
+MVP should focus on a single-project, single-account QA workflow.
+
+### Must Have
+
+- Project settings with website URL, project name, and one credential set.
+- Center live browser viewport showing what the agent is doing on the website.
+- Agent process log showing visible decisions, actions, evidence captures, and errors.
+- Left-side QA chat for issue intake and user context.
+- Ability to create a QA task from chat.
+- Right-side task board.
+- Task statuses: Inbox, In Progress, Needs Help, Failed, Passed, Ready for Developer.
+- Task detail view with comments.
+- Structured bug report output.
+- Screenshot upload support.
+- Agent-generated task title, summary, expected behavior, actual behavior, and repro steps.
+- Agent comments explaining findings.
+- Basic website investigation using configured URL.
+- Live browser frame streaming during website investigation.
+- Pass/fail outcome.
+- Evidence attachment model, even if some capture tools are basic at first.
+
+### Should Have
+
+- Console error capture.
+- Network error capture.
+- Browser viewport metadata.
+- Screenshot annotation with arrows or boxes.
+- Task confidence score.
+- Agent-generated severity.
+- Ability to update an existing task from chat.
+- Ability to move a task by chat command.
+
+### Nice to Have
+
+- Video evidence capture.
+- Automatic duplicate issue detection.
+- Suggested labels.
+- Project knowledge notes.
+- Exportable developer handoff markdown.
+- Search and filters across tasks.
+
+---
+
+## Coming Soon Scope
+
+These features are important but should not distract from the MVP.
+
+### Multi-Account Testing
+
+Support multiple saved accounts per project:
+
+- Low-tier
+- Mid-tier
+- High-tier
+- Admin
+- Custom roles
+
+The agent should test the same flow across accounts and create a comparison report.
+
+### Role and Permission Matrix
+
+For each feature or page, MrQA should be able to record:
+
+- Which account can access it
+- Which account cannot access it
+- Whether that matches expected permissions
+- Which features differ by tier
+
+### Regression Runs
+
+The agent should eventually re-run known tasks or flows to determine whether issues are fixed.
+
+### Integrations
+
+Potential future integrations:
+
+- Asana
+- Linear
+- Jira
+- GitHub Issues
+- Slack
+- Microsoft Teams
+
+The internal board should work first. External sync can come later.
+
+---
+
+## Data Model
+
+### Project
+
+```ts
+interface Project {
+  id: string;
+  name: string;
+  websiteUrl: string;
+  testingNotes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+### Credential
+
+```ts
+interface Credential {
+  id: string;
+  projectId: string;
+  label: string;
+  username: string;
+  encryptedPassword: string;
+  accountType: 'default' | 'low_tier' | 'mid_tier' | 'high_tier' | 'admin' | 'custom';
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+For MVP, only one active default credential is required. The broader shape supports future multi-account testing.
+
+### Task
+
+```ts
+type TaskStatus =
+  | 'inbox'
+  | 'in_progress'
+  | 'needs_help'
+  | 'failed'
+  | 'passed'
+  | 'ready_for_developer';
+
+type Severity = 'critical' | 'high' | 'medium' | 'low';
+type Confidence = 'high' | 'medium' | 'low';
+
+interface QaTask {
+  id: string;
+  projectId: string;
+  title: string;
+  status: TaskStatus;
+  severity?: Severity;
+  confidence?: Confidence;
+  pageUrl?: string;
+  summary: string;
+  expectedBehavior?: string;
+  actualBehavior?: string;
+  reproductionSteps: string[];
+  developerHandoff?: string;
+  createdBy: 'user' | 'agent';
+  assignedAgentRunId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+### Evidence
+
+```ts
+type EvidenceType =
+  | 'screenshot'
+  | 'annotated_screenshot'
+  | 'video'
+  | 'console_log'
+  | 'network_log'
+  | 'dom_snapshot'
+  | 'note';
+
+interface Evidence {
+  id: string;
+  taskId: string;
+  type: EvidenceType;
+  url?: string;
+  text?: string;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+}
+```
+
+### Comment
+
+```ts
+interface TaskComment {
+  id: string;
+  taskId: string;
+  authorType: 'user' | 'agent';
+  body: string;
+  createdAt: string;
+}
+```
+
+### Agent Run
+
+```ts
+interface AgentRun {
+  id: string;
+  projectId: string;
+  taskId?: string;
+  status: 'queued' | 'running' | 'completed' | 'blocked' | 'failed';
+  goal: string;
+  resultSummary?: string;
+  startedAt: string;
+  completedAt?: string;
+  costEstimate?: number;
+  stepCount?: number;
+}
+```
+
+---
+
+## UI Requirements
+
+### Layout
+
+The app should feel like an operational QA console:
+
+- Left or top navigation for project and settings access.
+- Left rail for chat and issue intake.
+- Center panel for the live browser viewport and agent process log.
+- Right rail for task board and task detail.
+- Task detail view available by selecting a task.
+- Evidence previews available inside task detail.
+
+The live browser viewport should remain the primary work surface during an investigation. The chat should remain close enough for the user to add context while the board remains visible enough to show status movement.
+
+### Settings Screen
+
+The settings screen should include:
+
+- Project name input
+- Website URL input
+- Username input
+- Password input
+- Testing notes textarea
+- Save button
+- Credential configured indicator
+- Coming soon area for multiple accounts
+
+### Chat Screen
+
+The chat should include:
+
+- Message history
+- File upload
+- Screenshot upload
+- Video upload placeholder if video is not implemented yet
+- Active project indicator
+- Agent status indicator
+- Task creation confirmation
+- Links from messages to created tasks
+
+### Live Agent View
+
+The live agent view should include:
+
+- Browser frame stream.
+- Current status.
+- Current step.
+- Current URL and title.
+- Manual Run Agent button.
+- Agent process log with visible QA reasoning summaries.
+- Empty state when no investigation is active.
+- Error state when the browser run fails.
+
+### Board
+
+The board should include:
+
+- Column headers
+- Task cards
+- Status movement
+- Severity and confidence indicators
+- Visual evidence indicator when attachments exist
+- Quick open for task detail
+
+---
+
+## Agent Operating Rules
+
+The agent should follow these rules during QA work:
+
+1. Use the active project's website unless the user explicitly gives another target.
+2. Use saved credentials only for the active project.
+3. Investigate the smallest path likely to answer the user's issue.
+4. Capture evidence before making a final fail claim.
+5. Distinguish confirmed bugs from suspected bugs.
+6. Mark unclear cases as Needs Help instead of pretending certainty.
+7. Keep task comments factual and useful.
+8. Do not expose sensitive credentials in comments or task descriptions.
+9. Prefer developer-ready detail over long conversational speculation.
+10. Stream visible browser frames and process events while running.
+11. Explain actions and evidence in user-visible summaries without exposing hidden private chain-of-thought.
+12. Stop when enough evidence exists for the current task.
+
+---
+
+## Task Status Decision Rules
+
+| Status | When Agent Should Use It |
+|---|---|
+| Inbox | New report has not been investigated |
+| In Progress | Agent is actively checking the issue |
+| Needs Help | Missing access, missing context, ambiguous expected behavior, or unable to reproduce |
+| Failed | Bug is reproduced or strong evidence confirms broken behavior |
+| Passed | Behavior works as expected under tested conditions |
+| Ready for Developer | Failed task has clear repro steps, evidence, and handoff detail |
+
+Failed and Ready for Developer are related but not identical. A task can be Failed before it is fully ready for a developer. Ready for Developer means the task is packaged cleanly enough to hand off.
+
+---
+
+## Acceptance Criteria
+
+The product direction is successful when:
+
+- A user can configure a website and credentials.
+- A user can chat with the QA agent in the intake rail.
+- A user can watch the agent operate in the center live browser viewport.
+- A user can see the agent process log update while the agent investigates.
+- A user can provide a vague issue and receive a structured task.
+- A user can upload a screenshot and have the agent identify a likely issue.
+- The agent can create tasks on the right-side board.
+- Tasks can move between Inbox, In Progress, Needs Help, Failed, Passed, and Ready for Developer.
+- Tasks include comments and investigation notes.
+- Developer-ready tasks include expected behavior, actual behavior, repro steps, and evidence.
+- The agent works quickly enough to feel interactive.
+- Multi-account testing is visible as coming soon but does not block MVP.
+
+---
+
+## Open Product Questions
+
+These do not block the current plan, but they should be answered before implementation is finalized:
+
+1. Should the MVP store credentials locally, in the backend database, or through a secrets provider?
+2. Should the agent run browser investigations in the user's browser session or in a server-controlled browser?
+3. What file size limits should screenshots and videos have?
+4. Should task statuses be customizable later, or fixed for the first version?
+5. Should Ready for Developer automatically sync to an external tool later, such as Asana, Linear, Jira, or GitHub Issues?
+6. What should the default investigation step or time limit be before the agent asks for help?
+
+---
+
+## Near-Term Build Order
+
+1. Replace old mapping-first product language with chat-first QA task language.
+2. Build or refine project settings for name, website URL, and one credential set.
+3. Build the center live browser viewport and agent process log.
+4. Build the left chat experience around QA intake and investigation steering.
+5. Build the right-side task board and task detail model.
+6. Add task creation from chat.
+7. Add comments and status updates.
+8. Add screenshot upload and evidence attachments.
+9. Add structured developer-ready task generation.
+10. Add basic browser investigation against configured website.
+11. Add coming soon UI for multi-account testing.
+
+---
+
+## Summary
+
+MrQA should be a fast AI QA teammate inside a focused web app. The user configures a project and website, gives context through the chat rail, watches the agent work in the center live browser viewport, and tracks issues on the right-side board. The agent's main job is to diagnose problems, gather proof, and create high-quality bug tasks for developers. Multi-account permission testing is an important future direction, but the MVP should stay focused on one project, one website, one credential set, live investigation visibility, and excellent QA task creation.

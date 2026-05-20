@@ -17,6 +17,14 @@ import { generateAllMaps } from './maps.js';
 import { llmComplete, LlmDisabledError } from './llm.js';
 import { getMode, type MappingModeId, type MappingTweaks } from './mappingModes.js';
 import { ENV } from './env.js';
+import { uploadBuffer, isStorageEnabled } from './storage.js';
+import {
+  registerSession,
+  unregisterSession,
+  checkpoint,
+  drainHints,
+  SessionStoppedError,
+} from './sessionControl.js';
 
 interface RunOpts {
   sessionId: string;
@@ -25,6 +33,9 @@ interface RunOpts {
   prompt: string;
   mode: MappingModeId;
   maxSteps?: number;
+  /** Run the browser with a visible window. Coerced to headless on hosted runtimes (no display)
+   *  unless ALLOW_HEADED=1 in env. Ignored by non-Playwright modes. */
+  headless?: boolean;
 }
 
 interface DiscoveredStep {
@@ -34,11 +45,74 @@ interface DiscoveredStep {
   expected?: string;
 }
 
-let sharedBrowser: Browser | null = null;
-async function getBrowser(): Promise<Browser> {
-  if (sharedBrowser && sharedBrowser.isConnected()) return sharedBrowser;
-  sharedBrowser = await chromium.launch({ headless: true });
-  return sharedBrowser;
+// Cache one Browser per headless-flag value so a headed and headless
+// session don't fight over the same instance.
+const sharedBrowsers: Partial<Record<'headed' | 'headless', Browser>> = {};
+
+function resolveHeadless(requested: boolean | undefined): boolean {
+  // Default to headless. Honor explicit `headless: false` only when the host
+  // permits it (local dev, or container with xvfb + ALLOW_HEADED=1).
+  if (requested === false && (ENV.NODE_ENV !== 'production' || ENV.ALLOW_HEADED)) {
+    return false;
+  }
+  return true;
+}
+
+async function getBrowser(headless: boolean): Promise<Browser> {
+  const slot: 'headed' | 'headless' = headless ? 'headless' : 'headed';
+  const existing = sharedBrowsers[slot];
+  if (existing && existing.isConnected()) return existing;
+  const launched = await chromium.launch({ headless });
+  sharedBrowsers[slot] = launched;
+  return launched;
+}
+
+// Offload byte-heavy fields on a SnapshotExtras to S3, replacing the inline
+// payload with a `{ key, url, bytes, contentType }` reference. Keys that fail
+// to upload are left untouched so the snapshot is still valid.
+async function offloadExtrasToStorage(extras: SnapshotExtras, sessionId: string): Promise<void> {
+  const stem = `sessions/${sessionId}/${randomUUID()}`;
+  const tasks: Array<Promise<unknown>> = [];
+
+  if (extras.screenshot) {
+    const buf = Buffer.from(extras.screenshot, 'base64');
+    tasks.push(
+      uploadBuffer(`${stem}-screenshot.png`, buf, 'image/png').then((r) => {
+        if (r) (extras as Record<string, unknown>).screenshot = r;
+      }),
+    );
+  }
+  if (extras.fullPageScreenshot) {
+    const buf = Buffer.from(extras.fullPageScreenshot, 'base64');
+    tasks.push(
+      uploadBuffer(`${stem}-fullpage.png`, buf, 'image/png').then((r) => {
+        if (r) (extras as Record<string, unknown>).fullPageScreenshot = r;
+      }),
+    );
+  }
+  if (extras.cssBodies?.length) {
+    for (let i = 0; i < extras.cssBodies.length; i++) {
+      const item = extras.cssBodies[i];
+      const buf = Buffer.from(item.body, 'utf8');
+      tasks.push(
+        uploadBuffer(`${stem}-css-${i}.css`, buf, 'text/css').then((r) => {
+          if (r) extras.cssBodies![i] = { url: item.url, body: '', bytes: item.bytes, storage: r } as never;
+        }),
+      );
+    }
+  }
+  if (extras.jsBodies?.length) {
+    for (let i = 0; i < extras.jsBodies.length; i++) {
+      const item = extras.jsBodies[i];
+      const buf = Buffer.from(item.body, 'utf8');
+      tasks.push(
+        uploadBuffer(`${stem}-js-${i}.js`, buf, 'application/javascript').then((r) => {
+          if (r) extras.jsBodies![i] = { url: item.url, body: '', bytes: item.bytes, storage: r } as never;
+        }),
+      );
+    }
+  }
+  await Promise.allSettled(tasks);
 }
 
 function log(sessionId: string, kind: string, text: string) {
@@ -50,42 +124,107 @@ function log(sessionId: string, kind: string, text: string) {
   bus.publish(`session:${sessionId}`, 'log', { id: entry._id, ts: entry.ts, kind, text });
 }
 
-async function summarizeElements(page: Page) {
-  return await page.evaluate(() => {
-    const SEL = 'a[href], button, [role="button"], [role="link"], input[type="submit"]';
-    const all = Array.from(document.querySelectorAll<HTMLElement>(SEL));
-    const visible = all.filter((el) => {
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      return rect.width > 4 && rect.height > 4 && style.visibility !== 'hidden' && style.display !== 'none';
+async function publishLiveFrame(sessionId: string, page: Page, step: number) {
+  try {
+    const title = (await page.title().catch(() => '')) || page.url();
+    const frame = await page.screenshot({ type: 'jpeg', quality: 48, fullPage: false, timeout: 1500 });
+    bus.publish(`session:${sessionId}`, 'frame', {
+      step,
+      url: page.url(),
+      title,
+      jpeg: frame.toString('base64'),
     });
-    return visible.slice(0, 80).map((el, index) => ({
-      index,
-      tag: el.tagName.toLowerCase(),
-      text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80),
-      role: el.getAttribute('role') || undefined,
-      href: (el as HTMLAnchorElement).href || undefined,
-    }));
-  });
+  } catch {
+    /* page may be navigating */
+  }
+}
+
+async function summarizeElements(page: Page) {
+  // Wait for the document to settle, then retry once if navigation kills the
+  // execution context mid-evaluate.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+      return await page.evaluate(() => {
+        const SEL = [
+          'a[href]',
+          'button',
+          '[role="button"]',
+          '[role="link"]',
+          'input:not([type="hidden"])',
+          'textarea',
+          'select',
+          '[contenteditable="true"]',
+          '[tabindex]:not([tabindex="-1"])',
+        ].join(',');
+        const all = Array.from(document.querySelectorAll<HTMLElement>(SEL));
+        const visible = all.filter((el) => {
+          const rect = el.getBoundingClientRect();
+          const style = window.getComputedStyle(el);
+          return rect.width > 4 && rect.height > 4 && style.visibility !== 'hidden' && style.display !== 'none';
+        });
+        return visible.slice(0, 80).map((el, index) => ({
+          index,
+          tag: el.tagName.toLowerCase(),
+          text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80),
+          role: el.getAttribute('role') || undefined,
+          href: (el as HTMLAnchorElement).href || undefined,
+          type: (el as HTMLInputElement).type || undefined,
+        }));
+      });
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (attempt === 0 && /Execution context was destroyed|navigation/i.test(msg)) {
+        await page.waitForTimeout(400);
+        continue;
+      }
+      throw err;
+    }
+  }
+  return [];
 }
 
 async function clickByIndex(page: Page, index: number): Promise<string | null> {
-  return await page.evaluate((idx) => {
-    const SEL = 'a[href], button, [role="button"], [role="link"], input[type="submit"]';
-    const all = Array.from(document.querySelectorAll<HTMLElement>(SEL));
-    const visible = all.filter((el) => {
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      return rect.width > 4 && rect.height > 4 && style.visibility !== 'hidden' && style.display !== 'none';
-    });
-    const el = visible[idx];
-    if (!el) return null;
-    const tag = el.tagName.toLowerCase();
-    const text = (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80);
-    el.scrollIntoView({ block: 'center' });
-    el.click();
-    return `${tag}${text ? ` "${text}"` : ''}`;
-  }, index);
+  try {
+    return await page.evaluate((idx) => {
+      const SEL = [
+        'a[href]',
+        'button',
+        '[role="button"]',
+        '[role="link"]',
+        'input:not([type="hidden"])',
+        'textarea',
+        'select',
+        '[contenteditable="true"]',
+        '[tabindex]:not([tabindex="-1"])',
+      ].join(',');
+      const all = Array.from(document.querySelectorAll<HTMLElement>(SEL));
+      const visible = all.filter((el) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 4 && rect.height > 4 && style.visibility !== 'hidden' && style.display !== 'none';
+      });
+      const el = visible[idx];
+      if (!el) return null;
+      const tag = el.tagName.toLowerCase();
+      const text = (
+        el.innerText ||
+        el.getAttribute('aria-label') ||
+        el.getAttribute('placeholder') ||
+        (el as HTMLInputElement).name ||
+        (el as HTMLInputElement).type ||
+        ''
+      ).trim().slice(0, 80);
+      el.scrollIntoView({ block: 'center' });
+      el.click();
+      return `${tag}${text ? ` "${text}"` : ''}`;
+    }, index);
+  } catch (err) {
+    if (/Execution context was destroyed|navigation/i.test((err as Error).message)) {
+      return null; // navigation already happened — caller will continue the loop
+    }
+    throw err;
+  }
 }
 
 async function persistWorkflow(opts: {
@@ -148,6 +287,17 @@ async function markFailed(sessionId: string, msg: string) {
   bus.publish(`session:${sessionId}`, 'status', { status: 'failed' });
 }
 
+async function markStopped(sessionId: string, workflowsFound: number) {
+  await col
+    .sessions()
+    .updateOne(
+      { _id: sessionId },
+      { $set: { status: 'stopped', completed_at: Date.now(), workflows_found: workflowsFound } },
+    );
+  bus.publish(`session:${sessionId}`, 'status', { status: 'stopped', workflowsFound });
+  log(sessionId, 'info', `Session stopped — ${workflowsFound} workflows captured`);
+}
+
 async function markCompleted(sessionId: string, workflowsFound: number, summary: string) {
   await col.sessions().updateOne(
     { _id: sessionId },
@@ -162,13 +312,20 @@ async function markCompleted(sessionId: string, workflowsFound: number, summary:
 export async function runSession(opts: RunOpts) {
   const meta = getMode(opts.mode);
   log(opts.sessionId, 'info', `Mode: ${meta.label} (${meta.id}) — family=${meta.family}`);
+  registerSession(opts.sessionId);
   try {
     if (meta.family === 'docs') return await runDocsMode(opts, meta.tweaks || {});
     if (meta.family === 'flow') return await runFlowMode(opts, meta.tweaks || {});
     if (meta.family === 'crawl') return await runCrawlMode(opts);
     return await runPlaywrightMode(opts, meta.tweaks || {});
   } catch (err) {
+    if (err instanceof SessionStoppedError) {
+      // Already handled inside the mode runners; just swallow here.
+      return;
+    }
     await markFailed(opts.sessionId, `Run failed: ${(err as Error).message}`);
+  } finally {
+    unregisterSession(opts.sessionId);
   }
 }
 
@@ -177,7 +334,11 @@ export async function runSession(opts: RunOpts) {
 async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
   const { sessionId, projectId, url, prompt, mode } = opts;
   const maxSteps = tweaks.maxSteps ?? opts.maxSteps ?? 12;
-  log(sessionId, 'info', `Agent starting: ${url}`);
+  const headless = resolveHeadless(opts.headless);
+  if (opts.headless === false && headless) {
+    log(sessionId, 'info', 'Headed mode requested but host has no display — falling back to headless');
+  }
+  log(sessionId, 'info', `Agent starting: ${url} (${headless ? 'headless' : 'headed'})`);
 
   const docsRows = await col
     .documents()
@@ -189,12 +350,19 @@ async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
   if (mode === 'hybrid' && docsContext) goal = `${prompt}\n\nFocus on features mentioned in the docs.`;
   if (tweaks.goalPrefix) goal = `${tweaks.goalPrefix}\n\n${goal}`;
 
-  const browser = await getBrowser();
+  const browser = await getBrowser(headless);
   const ctx = await browser.newContext({
     viewport: tweaks.viewport || { width: 1280, height: 800 },
     isMobile: !!tweaks.mobile,
     hasTouch: !!tweaks.mobile,
     colorScheme: tweaks.colorScheme || 'light',
+  });
+  // tsx/esbuild injects `__name(...)` wrappers into every function it transpiles.
+  // When Playwright serializes a callback for page.evaluate(), those wrappers go
+  // along for the ride but `__name` doesn't exist in the browser. Shim it.
+  await ctx.addInitScript(() => {
+    // @ts-expect-error - injected for esbuild keepNames compatibility
+    if (typeof globalThis.__name !== 'function') globalThis.__name = (fn: unknown) => fn;
   });
   const page = await ctx.newPage();
 
@@ -292,6 +460,10 @@ async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
       if (pageCss.length) extras.cssBodies = pageCss;
       if (pageJs.length) extras.jsBodies = pageJs;
       if (pageDownloads.length) extras.downloads = pageDownloads;
+      // If S3 is configured, offload byte-heavy fields so Mongo only stores references.
+      if (isStorageEnabled()) {
+        await offloadExtrasToStorage(extras, sessionId);
+      }
       const hasExtras = Object.keys(extras).length > 0;
       await persistSnapshot(projectId, sessionId, snap, hasExtras ? extras : undefined);
       const extraSummary: string[] = [];
@@ -312,21 +484,41 @@ async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
     }
   };
 
+  let stoppedEarly = false;
   try {
+    log(sessionId, 'exploring', `Opening website: ${url}`);
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     log(sessionId, 'exploring', `Loaded ${page.url()}`);
-    await page.waitForTimeout(800);
+    await publishLiveFrame(sessionId, page, 0);
+    await page.waitForTimeout(250);
     await captureCurrent(url);
     resetCapture();
 
     for (let step = 0; step < maxSteps; step++) {
-      await page.waitForTimeout(700);
+      try {
+        await checkpoint(sessionId);
+      } catch (err) {
+        if (err instanceof SessionStoppedError) {
+          stoppedEarly = true;
+          break;
+        }
+        throw err;
+      }
+      await page.waitForTimeout(250);
       const title = (await page.title()) || page.url();
       const elements = await summarizeElements(page);
       if (!elements.length) {
         log(sessionId, 'info', 'No interactive elements found');
         break;
       }
+
+      // Drain any operator steer hints injected via /sessions/:id/hint.
+      const hints = drainHints(sessionId);
+      if (hints.length) {
+        for (const h of hints) log(sessionId, 'info', `Operator hint: ${h}`);
+      }
+
+      await publishLiveFrame(sessionId, page, step + 1);
 
       const plan = await planNextStep({
         goal,
@@ -335,6 +527,7 @@ async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
         recentUrls,
         elements,
         docs: docsContext,
+        hints,
       });
 
       if (plan.done) {
@@ -342,7 +535,7 @@ async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
         break;
       }
 
-      log(sessionId, 'exploring', `Step ${step + 1}: ${plan.reason}`);
+      log(sessionId, 'thinking', `Decision for step ${step + 1}: ${plan.reason}`);
       const before = page.url();
       const clicked = await clickByIndex(page, plan.index);
       if (!clicked) {
@@ -355,12 +548,15 @@ async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
         action: `Click ${clicked}`,
         expected: plan.workflowTitle || `Navigates from ${title}`,
       });
+      log(sessionId, 'action', `Clicked ${clicked}`);
 
       try {
         await page.waitForLoadState('domcontentloaded', { timeout: 8000 });
       } catch {
         /* SPA may not fire load */
       }
+      await page.waitForTimeout(300);
+      await publishLiveFrame(sessionId, page, step + 1);
 
       const after = page.url();
       recentUrls.push(after);
@@ -389,6 +585,11 @@ async function runPlaywrightMode(opts: RunOpts, tweaks: MappingTweaks) {
     }
   } finally {
     await ctx.close().catch(() => {});
+  }
+
+  if (stoppedEarly) {
+    await markStopped(sessionId, workflowsFound);
+    return;
   }
 
   if (!tweaks.skipMapGeneration) {
